@@ -1,0 +1,33 @@
+[Unit]
+Description=rmAI-Bridge worker (reMarkable <-> Claude API)
+Documentation=https://github.com/Bumblebiber/rmAI-Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=rmai
+Group=rmai
+EnvironmentFile=/etc/rmai-bridge/env
+WorkingDirectory=/opt/rmai-bridge
+ExecStart=/opt/rmai-bridge/venv/bin/python /opt/rmai-bridge/worker.py
+
+# Sandboxing — protects the Anthropic API key and rmapi token
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadWritePaths=/var/lib/rmai-bridge /home/rmai/.config/rmapi
+
+# Resource limits
+MemoryMax=512M
+CPUQuota=50%
+TimeoutStartSec=300

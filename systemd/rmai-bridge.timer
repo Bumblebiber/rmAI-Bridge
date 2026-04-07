@@ -1,0 +1,14 @@
+[Unit]
+Description=Run rmAI-Bridge worker periodically
+Documentation=https://github.com/Bumblebiber/rmAI-Bridge
+
+[Timer]
+# First run 1 min after boot, then every 60s after the previous run finished.
+# OnUnitInactiveSec guarantees no overlap — critical to avoid double-processing.
+OnBootSec=1min
+OnUnitInactiveSec=60s
+AccuracySec=5s
+Unit=rmai-bridge.service
+
+[Install]
+WantedBy=timers.target
