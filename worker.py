@@ -5,16 +5,16 @@ rmAI-Bridge worker — single polling pass.
 Run by systemd timer. Each invocation:
   1. Lists all configured Inbox/<preset> folders via rmapi.
   2. Skips documents already recorded in the SQLite state DB.
-  3. Downloads new documents, converts to PNG, sends to Claude.
-  4. Renders the response to PDF and uploads to Outbox.
-  5. Records the document hash in state so it isn't reprocessed.
+  3. Downloads new documents (rmapi geta -> PDF), rasterizes to PNG.
+  4. Invokes the `claude` CLI with the preset prompt and the PNGs.
+  5. Renders the response to PDF and uploads to Outbox.
+  6. Records the document hash in state so it isn't reprocessed.
 
-Designed to be idempotent and safe to run on a systemd OnUnitInactiveSec
-schedule (no overlap, see rmai-bridge.timer).
+Uses the locally installed Claude Code CLI (not the Anthropic SDK), so it
+inherits the user's existing Claude Code authentication and subscription.
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import logging
 import os
@@ -27,7 +27,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
-from anthropic import Anthropic
 
 from render_pdf import render_response_pdf
 
@@ -38,15 +37,16 @@ logging.basicConfig(
 )
 
 CONFIG_PATH = Path(os.environ.get("RMAI_CONFIG", "/etc/rmai-bridge/presets.yaml"))
-STATE_PATH = Path(os.environ.get("RMAI_STATE", "/var/lib/rmai-bridge/state.db"))
+STATE_PATH = Path(os.environ.get("RMAI_STATE", str(Path.home() / ".local/share/rmai-bridge/state.db")))
+CLAUDE_BIN = os.environ.get("RMAI_CLAUDE_BIN", "claude")
+CLAUDE_TIMEOUT = int(os.environ.get("RMAI_CLAUDE_TIMEOUT", "300"))
 
 
 @dataclass
 class Preset:
     name: str
-    model: str
     prompt: str
-    max_tokens: int = 4096
+    model: str | None = None  # None = use Claude Code default
 
 
 def rmapi(*args: str) -> str:
@@ -102,8 +102,6 @@ def list_inbox(folder: str) -> list[str]:
 
 def download_doc(remote: str, dest_dir: Path) -> Path:
     """Download a document via rmapi geta (annotated PDF export)."""
-    # `geta` exports notebooks as PDF — works for v6/Color (Paper Pro).
-    # Saves into current working dir, so we cd to dest_dir.
     cwd = os.getcwd()
     os.chdir(dest_dir)
     try:
@@ -134,22 +132,48 @@ def file_hash(path: Path) -> str:
     return h.hexdigest()
 
 
-def call_claude(client: Anthropic, preset: Preset, pngs: list[Path]) -> str:
-    content: list[dict] = []
-    for png in pngs:
-        data = base64.standard_b64encode(png.read_bytes()).decode()
-        content.append({
-            "type": "image",
-            "source": {"type": "base64", "media_type": "image/png", "data": data},
-        })
-    content.append({"type": "text", "text": preset.prompt})
+def call_claude_cli(preset: Preset, pngs: list[Path], workdir: Path) -> str:
+    """Invoke `claude -p` with the preset prompt and image files.
 
-    msg = client.messages.create(
-        model=preset.model,
-        max_tokens=preset.max_tokens,
-        messages=[{"role": "user", "content": content}],
+    Strategy: Claude Code's Read tool can natively load PNGs. We give Claude
+    access to the temp dir via --add-dir and reference each image file by
+    absolute path inside the prompt. The model then "sees" the sketches via
+    its built-in Read tool.
+    """
+    image_lines = "\n".join(f"- {p}" for p in pngs)
+    full_prompt = (
+        f"{preset.prompt}\n\n"
+        f"Lies die folgenden Bilddateien (Seiten einer Skizze vom reMarkable Paper Pro) "
+        f"mit deinem Read-Tool und beziehe dich in deiner Antwort auf alle Seiten:\n"
+        f"{image_lines}\n\n"
+        f"Antworte auf Deutsch. Gib NUR die Beschreibung/Antwort aus, keine Meta-Kommentare."
     )
-    return "".join(block.text for block in msg.content if block.type == "text")
+
+    cmd = [
+        CLAUDE_BIN,
+        "-p",
+        "--output-format", "text",
+        "--add-dir", str(workdir),
+        "--allowedTools", "Read",
+        "--permission-mode", "bypassPermissions",
+    ]
+    if preset.model:
+        cmd += ["--model", preset.model]
+    cmd.append(full_prompt)
+
+    LOG.debug("invoking: %s", " ".join(cmd[:-1]) + " <prompt>")
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=CLAUDE_TIMEOUT,
+        cwd=str(workdir),
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"claude CLI exited {result.returncode}: {result.stderr.strip()[:500]}"
+        )
+    return result.stdout.strip()
 
 
 def upload_pdf(pdf: Path, remote_folder: str) -> None:
@@ -157,7 +181,6 @@ def upload_pdf(pdf: Path, remote_folder: str) -> None:
 
 
 def process_document(
-    client: Anthropic,
     conn: sqlite3.Connection,
     preset: Preset,
     inbox_path: str,
@@ -182,8 +205,9 @@ def process_document(
             LOG.error("no PNGs rendered from %s", pdf)
             return
 
-        response_text = call_claude(client, preset, pngs)
-        LOG.info("Claude response: %d chars", len(response_text))
+        LOG.info("calling claude CLI with %d page(s)", len(pngs))
+        response_text = call_claude_cli(preset, pngs, tmpdir)
+        LOG.info("claude response: %d chars", len(response_text))
 
         out_pdf = tmpdir / f"{doc_name}__antwort.pdf"
         render_response_pdf(
@@ -216,9 +240,8 @@ def main() -> int:
     presets = {
         name: Preset(
             name=name,
-            model=p["model"],
             prompt=p["prompt"],
-            max_tokens=p.get("max_tokens", 4096),
+            model=p.get("model"),
         )
         for name, p in cfg["presets"].items()
     }
@@ -229,13 +252,10 @@ def main() -> int:
     if not shutil.which("pdftoppm"):
         LOG.error("pdftoppm not found (install poppler-utils)")
         return 2
-
-    api_key = os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
-        LOG.error("ANTHROPIC_API_KEY not set")
+    if not shutil.which(CLAUDE_BIN):
+        LOG.error("%s not found in PATH", CLAUDE_BIN)
         return 2
 
-    client = Anthropic(api_key=api_key)
     conn = init_state(STATE_PATH)
 
     for preset_name, preset in presets.items():
@@ -243,7 +263,7 @@ def main() -> int:
         for doc_name in list_inbox(inbox_path):
             try:
                 process_document(
-                    client, conn, preset, inbox_path, doc_name, outbox, archive
+                    conn, preset, inbox_path, doc_name, outbox, archive
                 )
             except Exception as exc:  # noqa: BLE001
                 LOG.exception("failed to process %s: %s", doc_name, exc)

@@ -1,12 +1,11 @@
 # rmAI-Bridge presets
 #
-# Each preset maps a reMarkable folder to a Claude prompt + model.
+# Each preset maps a reMarkable folder to a Claude prompt.
 # Drop a document into /KI/Inbox/<preset_name>/ on the tablet to trigger it.
 #
-# model options:
-#   claude-opus-4-6        — best reasoning, slowest, most expensive
-#   claude-sonnet-4-6      — balanced (recommended default)
-#   claude-haiku-4-5-20251001 — fastest, cheapest, fine for OCR
+# `model` is optional. If omitted, Claude Code uses its configured default
+# (which on a subscription account is Sonnet 4.6). Override per preset if
+# you want a specific one, e.g. `model: opus` for complex diagrams.
 
 inbox_root: "/KI/Inbox"
 outbox: "/KI/Outbox"
@@ -14,8 +13,6 @@ archive: "/KI/Archiv"
 
 presets:
   Skizze:
-    model: claude-sonnet-4-6
-    max_tokens: 4096
     prompt: |
       Du bekommst eine Hand-Skizze oder ein Diagramm von einem reMarkable
       Paper Pro. Beschreibe präzise und strukturiert, was zu sehen ist:
@@ -23,8 +20,3 @@ presets:
       Architektur- oder UI-Entwurf ist, formuliere die Beschreibung so, dass
       sie als Kontext für eine Claude-Code-Session direkt verwendbar ist
       (klar, technisch, ohne Spekulation über nicht Sichtbares).
-
-  # Add more presets as you go. Examples:
-  # Mermaid:
-  #   model: claude-sonnet-4-6
-  #   prompt: "Wandle die Skizze in valides Mermaid-Diagramm-Markup um."
