@@ -102,3 +102,9 @@ the response PDF will appear in `KI/Outbox`.
 - **`claude` exits non-zero**: check `journalctl -u rmai-bridge.service` — Claude Code
   prints permission/credential errors to stderr.
 - **First call is slow**: Claude Code spins up; subsequent calls are faster.
+- **`rmapi put` returns HTTP 400 ("Unable to sync")**: the reMarkable sync:fox v3
+  upload API changed in 2025. `rmapi put` and `rmapi mput` are broken for uploads.
+  Direct API workaround: upload blobs via `PUT https://internal.cloud.remarkable.com/sync/v3/files/{sha256}`
+  with headers `rm-filename: {uuid}.{ext}` and `x-goog-hash: crc32c={base64_crc32c}`.
+  Document and root index files use `rm-filename: {uuid}.docSchema` / `rm-filename: root.docSchema`
+  with `Content-Type: text/plain; charset=UTF-8`. See `worker.py` for implementation.
